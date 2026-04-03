@@ -1,0 +1,37 @@
+# RAG考研问答系统依赖
+
+# 核心依赖
+faiss-cpu>=1.7.4
+sentence-transformers>=2.2.2
+rank-bm25>=0.2.2
+numpy>=1.21.0
+
+# LLM相关
+openai>=1.0.0  # 用于deepseek API调用
+langchain==1.2.13
+langchain-community>=0.3.0
+langchain-openai>=0.3.0
+langchain-text-splitters>=0.3.0
+langchain-classic>=1.0.0
+
+# 数据处理
+pandas>=2.0.0
+pypdf>=3.17.0
+python-docx>=1.1.0
+beautifulsoup4>=4.12.0
+jieba>=0.42.1
+
+# Web框架
+fastapi>=0.104.0
+uvicorn>=0.24.0
+gradio>=4.0.0
+
+# 其他工具
+tiktoken>=0.5.0  # token计数
+python-dotenv>=1.0.0  # 环境变量管理
+loguru>=0.7.2  # 日志管理
+
+# 开发依赖
+pytest>=7.4.0
+black>=23.0.0
+flake8>=6.0.0
