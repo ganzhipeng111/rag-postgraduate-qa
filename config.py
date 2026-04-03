@@ -64,7 +64,7 @@ class GenerationConfig:
     max_answer_tokens: int = 1000
 
     # 提示模板
-    prompt_template_path: str = "./prompts/default_prompt.txt"
+    prompt_template_path: str = "./prompts/answer_prompt.txt"
 
     # 幻觉减少
     enable_fact_checking: bool = True

@@ -8,8 +8,9 @@ import os
 import json
 import argparse
 import logging
+import re
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Union
 from datetime import datetime
 import hashlib
 from dotenv import load_dotenv
@@ -25,13 +26,59 @@ from langchain_community.document_loaders import JSONLoader
 from langchain_community.vectorstores import FAISS
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_classic.chains import RetrievalQA, ConversationalRetrievalChain
-from langchain_classic.memory import ConversationBufferMemory
+from langchain_classic.memory import ConversationBufferMemory, ConversationBufferWindowMemory
 from langchain_core.prompts import PromptTemplate
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
+from collections import deque
 
 # 本地导入
 from config import ConfigManager
+
+class SlidingWindowMemory:
+    """滑动窗口记忆，保留最近N轮对话"""
+
+    def __init__(self, window_size: int = 8):
+        """
+        初始化滑动窗口记忆
+
+        Args:
+            window_size: 窗口大小，保留的对话轮数
+        """
+        self.window_size = window_size
+        self.history = deque(maxlen=window_size * 2)  # 每轮包含问题和回答
+
+    def add_interaction(self, question: str, answer: str) -> None:
+        """添加一轮对话交互"""
+        self.history.append(("user", question))
+        self.history.append(("assistant", answer))
+
+    def get_history(self) -> List[Tuple[str, str]]:
+        """获取对话历史"""
+        return list(self.history)
+
+    def get_formatted_history(self, as_string: bool = False) -> Union[str, List[str]]:
+        """获取格式化的对话历史"""
+        formatted = []
+        for i in range(0, len(self.history), 2):
+            if i + 1 < len(self.history):
+                role_q, question = self.history[i]
+                role_a, answer = self.history[i + 1]
+                formatted.append(f"用户: {question}")
+                formatted.append(f"助手: {answer}")
+
+        if as_string:
+            return "\n".join(formatted)
+        return formatted
+
+    def clear(self) -> None:
+        """清空对话历史"""
+        self.history.clear()
+
+    def count_turns(self) -> int:
+        """返回当前对话轮数"""
+        return len(self.history) // 2
+
 
 class LangChainRAGAgent:
     """基于LangChain的RAG Agent"""
@@ -53,8 +100,59 @@ class LangChainRAGAgent:
         self.retriever = None
         self.llm = None
         self.qa_chain = None
+        self.memory = SlidingWindowMemory(window_size=8)  # 滑动窗口记忆，保留最近8轮对话
 
         logger.info("LangChain RAG Agent初始化开始")
+
+    def is_cs_postgraduate_question(self, question: str) -> bool:
+        """
+        判断问题是否属于计算机考研领域。
+        先使用关键词规则快速判断，边界情况再用LLM二分类。
+        """
+        text = (question or "").strip().lower()
+        if not text:
+            return False
+
+        cs_keywords = [
+            "408", "考研", "计算机", "数据结构", "操作系统", "组成原理", "计组",
+            "计算机网络", "网络层", "传输层", "tcp", "udp", "数据库", "sql",
+            "算法", "复杂度", "进程", "线程", "死锁", "虚拟内存", "分页",
+            "中断", "指令", "cpu", "缓存", "编译原理", "离散数学", "线性代数",
+            "概率论", "真题", "复试", "初试", "择校", "调剂"
+        ]
+        non_cs_keywords = [
+            "天气", "温度", "下雨", "股价", "股票", "基金", "彩票", "星座", "塔罗",
+            "电影", "电视剧", "综艺", "明星", "八卦", "体育", "足球", "篮球",
+            "旅游", "酒店", "机票", "美食", "菜谱", "减肥", "穿搭", "化妆",
+            "恋爱", "情感", "宠物", "笑话", "今天几号", "几点", "新闻"
+        ]
+
+        if any(k in text for k in non_cs_keywords) and not any(k in text for k in cs_keywords):
+            return False
+        if any(k in text for k in cs_keywords):
+            return True
+
+        # 仅保留中英文、数字和常见符号，降低噪声
+        cleaned = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff\s\?\？\.\,，。]", "", text)
+        if len(cleaned) <= 6:
+            return False
+
+        # 边界问题交给LLM做严格二分类（只输出YES/NO）
+        try:
+            if self.llm is None:
+                return False
+            classify_prompt = (
+                "你是分类器。判断用户问题是否属于“计算机考研（尤其408）”相关。\n"
+                "如果属于，输出 YES；如果不属于，输出 NO。\n"
+                "只输出 YES 或 NO，不要输出其他内容。\n\n"
+                f"用户问题：{question}"
+            )
+            cls_resp = self.llm.invoke(classify_prompt)
+            cls_text = (getattr(cls_resp, "content", "") or str(cls_resp)).strip().upper()
+            return cls_text.startswith("YES")
+        except Exception as e:
+            logger.warning(f"领域分类失败，默认拒答: {e}")
+            return False
 
     def load_documents(self, json_path: str) -> List[Document]:
         """
@@ -283,7 +381,7 @@ class LangChainRAGAgent:
 
     def create_qa_chain(self, retriever: Any, llm: Any,
                        chain_type: str = "stuff",
-                       memory: bool = False) -> Any:
+                       memory: bool = True) -> Any:
         """
         创建问答链
 
@@ -291,45 +389,77 @@ class LangChainRAGAgent:
             retriever: 检索器
             llm: LLM实例
             chain_type: 链类型
-            memory: 是否使用记忆
+            memory: 是否使用记忆（默认True，使用滑动窗口记忆）
 
         Returns:
             问答链
         """
         logger.info(f"创建问答链，类型={chain_type}, 记忆={memory}")
 
-        # 中文提示模板
-        prompt_template = """你是一个专业的计算机考研问答助手，请根据以下上下文信息回答用户的问题。
-        上下文信息可能包含多个相关文档，请仔细阅读并综合这些信息来回答问题。
-        当用户提问与计算机考研无关的问题时，请回答“这个问题不属于计算机考研范畴，请您重新提问。”
+        # 加载提示模板
+        def load_prompt_template(file_path: str, fallback_template: str, template_name: str) -> str:
+            """从文件加载提示模板，不存在时使用回退模板"""
+            path = Path(file_path)
+            if path.exists():
+                return path.read_text(encoding="utf-8")
+            else:
+                logger.warning(f"{template_name}文件不存在: {file_path}，使用内置回退模板")
+                return fallback_template
 
-        上下文信息:
-        {context}
+        # 加载回答提示模板
+        answer_template_path = self.config["generation"]["prompt_template_path"]
+        answer_fallback_template = """你是一个考研智能问答助手，请根据以下检索到的资料和对话历史回答问题。
 
-        用户问题: {question}
+对话历史：
+{chat_history}
 
-        请按照以下要求生成答案:
-        1. 基于上下文信息准确回答问题，不要编造上下文之外的信息
-        2. 如果上下文信息不足，请如实说明并给出获取更多信息的建议
-        3. 对于计算机专业问题，提供清晰、准确、专业的解释
-        4. 对于代码相关的问题，提供可运行的代码示例
-        5. 对于概念性问题，提供定义、特点、应用场景
-        6. 对于比较类问题，提供对比分析
-        7. 在答案末尾注明引用的文档编号
+检索到的相关资料：
+{context}
 
-        请生成专业、准确、有用的答案:"""
+用户问题：{question}
 
-        PROMPT = PromptTemplate(
-            template=prompt_template,
-            input_variables=["context", "question"]
+请根据以上信息回答问题，如果资料中没有相关信息，请如实说明。"""
+        answer_template = load_prompt_template(
+            answer_template_path,
+            answer_fallback_template,
+            "回答提示模板"
         )
 
-        chain_type_kwargs = {"prompt": PROMPT}
+        # 加载问题改写提示模板
+        rewrite_template_path = "./prompts/question_rewrite_prompt.txt"
+        rewrite_fallback_template = """请根据以下对话历史将当前问题改写成完整、明确的问题。
+
+对话历史：
+{chat_history}
+
+当前问题：{question}
+
+改写后的问题："""
+        rewrite_template = load_prompt_template(
+            rewrite_template_path,
+            rewrite_fallback_template,
+            "问题改写提示模板"
+        )
+
+        # 创建回答提示模板
+        answer_prompt = PromptTemplate(
+            template=answer_template,
+            input_variables=["context", "question", "chat_history"]
+        )
+
+        # 创建问题改写提示模板（用于ConversationalRetrievalChain的condense_question_prompt）
+        condense_question_prompt = PromptTemplate(
+            template=rewrite_template,
+            input_variables=["chat_history", "question"]
+        )
+
+        chain_type_kwargs = {"prompt": answer_prompt}
 
         if memory:
-            # 使用对话记忆
-            memory_obj = ConversationBufferMemory(
+            # 使用滑动窗口记忆（保留最近8轮对话）
+            memory_obj = ConversationBufferWindowMemory(
                 memory_key="chat_history",
+                k=16,  # 保留最近16条消息（8轮对话，每轮包含用户问题和助手回答）
                 return_messages=True,
                 output_key="answer"
             )
@@ -339,12 +469,13 @@ class LangChainRAGAgent:
                 retriever=retriever,
                 memory=memory_obj,
                 chain_type=chain_type,
-                chain_type_kwargs=chain_type_kwargs,
+                combine_docs_chain_kwargs=chain_type_kwargs,
+                condense_question_prompt=condense_question_prompt,
                 return_source_documents=True,
-                verbose=True
+                verbose=False
             )
         else:
-            # 简单的RetrievalQA
+            # 简单的RetrievalQA（无记忆）
             qa_chain = RetrievalQA.from_chain_type(
                 llm=llm,
                 chain_type=chain_type,
@@ -403,12 +534,12 @@ class LangChainRAGAgent:
         # 4. 初始化LLM
         self.llm = self.init_llm()
 
-        # 5. 创建问答链
+        # 5. 创建问答链（启用滑动窗口记忆）
         self.qa_chain = self.create_qa_chain(
             self.retriever,
             self.llm,
             chain_type="stuff",
-            memory=False
+            memory=True
         )
 
         logger.info("RAG Agent初始化完成")
@@ -428,12 +559,36 @@ class LangChainRAGAgent:
 
         start_time = datetime.now()
 
+        # 领域前置拦截：非计算机考研问题直接拒答，不进入检索和生成
+        if not self.is_cs_postgraduate_question(question):
+            response_time = (datetime.now() - start_time).total_seconds()
+            reject_answer = "这个问题不属于计算机考研范畴，请您重新提问。"
+            logger.info("问题被领域拦截，已拒答")
+            return {
+                "question": question,
+                "answer": reject_answer,
+                "sources": [],
+                "confidence": 1.0,
+                "response_time": response_time,
+                "timestamp": datetime.now().isoformat(),
+                "chat_history": self.memory.get_formatted_history(as_string=True),
+                "turns": self.memory.count_turns()
+            }
+
         try:
-            # 执行查询
-            result = self.qa_chain({"query": question})
+            # 执行查询（尝试不同输入键以适应不同链类型）
+            try:
+                # ConversationalRetrievalChain 通常使用 "question" 作为输入键
+                result = self.qa_chain({"question": question})
+            except (KeyError, TypeError):
+                # 否则尝试 "query" 键（RetrievalQA）
+                result = self.qa_chain({"query": question})
 
             # 提取结果
             answer = result.get("result", "")
+            if not answer:
+                answer = result.get("answer", "")
+
             source_docs = result.get("source_documents", [])
 
             # 处理源文档信息
@@ -447,10 +602,17 @@ class LangChainRAGAgent:
                 }
                 sources.append(source_info)
 
+            # 更新自定义滑动窗口记忆
+            if answer:
+                self.memory.add_interaction(question, answer)
+
             # 计算置信度（基于源文档数量和内容）
             confidence = min(0.3 + len(source_docs) * 0.1, 0.95) if source_docs else 0.3
 
             response_time = (datetime.now() - start_time).total_seconds()
+
+            # 获取当前对话历史（格式化）
+            formatted_history = self.memory.get_formatted_history(as_string=True)
 
             response = {
                 "question": question,
@@ -458,10 +620,12 @@ class LangChainRAGAgent:
                 "sources": sources,
                 "confidence": confidence,
                 "response_time": response_time,
-                "timestamp": datetime.now().isoformat()
+                "timestamp": datetime.now().isoformat(),
+                "chat_history": formatted_history,
+                "turns": self.memory.count_turns()
             }
 
-            logger.info(f"查询完成，置信度: {confidence:.2%}, 耗时: {response_time:.2f}秒")
+            logger.info(f"查询完成，置信度: {confidence:.2%}, 耗时: {response_time:.2f}秒, 对话轮数: {self.memory.count_turns()}")
             return response
 
         except Exception as e:
@@ -473,16 +637,42 @@ class LangChainRAGAgent:
         print("\n" + "="*60)
         print("LangChain RAG Agent - 交互模式")
         print("基于DeepSeek和FAISS的计算机考研问答系统")
-        print("输入 'quit' 或 'exit' 退出")
+        print("滑动窗口记忆（最近8轮对话）已启用")
+        print("可用命令:")
+        print("  /history - 显示对话历史")
+        print("  /clear   - 清空对话记忆")
+        print("  /turns   - 显示当前对话轮数")
+        print("  quit/exit/退出 - 退出程序")
         print("="*60)
 
         while True:
             try:
                 question = input("\n请输入问题: ").strip()
 
+                # 处理特殊命令
                 if question.lower() in ['quit', 'exit', '退出']:
                     print("再见!")
                     break
+                elif question.lower() in ['/history', '/历史']:
+                    history = self.memory.get_formatted_history(as_string=True)
+                    if history:
+                        print("\n对话历史:")
+                        print("="*40)
+                        print(history)
+                    else:
+                        print("对话历史为空")
+                    continue
+                elif question.lower() in ['/clear', '/清空']:
+                    self.memory.clear()
+                    # 同时清空链的内部记忆（如果存在）
+                    if hasattr(self.qa_chain, 'memory') and self.qa_chain.memory:
+                        self.qa_chain.memory.clear()
+                    print("对话记忆已清空")
+                    continue
+                elif question.lower() in ['/turns', '/轮数']:
+                    turns = self.memory.count_turns()
+                    print(f"当前对话轮数: {turns} (最多保留8轮)")
+                    continue
 
                 if not question:
                     continue
@@ -505,6 +695,7 @@ class LangChainRAGAgent:
 
                 print(f"\n置信度: {response['confidence']:.2%}")
                 print(f"响应时间: {response['response_time']:.2f}秒")
+                print(f"对话轮数: {response['turns']}/8")
 
             except KeyboardInterrupt:
                 print("\n\n程序被中断")

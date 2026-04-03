@@ -8,6 +8,9 @@
 - **智能文档切分**：支持中文友好的递归分割（按段落、句子、标点符号）
 - **高效向量检索**：基于 FAISS 的相似度搜索，毫秒级响应
 - **LLM 问答链**：集成 DeepSeek/OpenAI 等 LLM，生成准确答案
+- **领域问题拦截**：非计算机考研问题会在检索前被识别并礼貌拒答
+- **多轮对话记忆**：默认启用滑动窗口记忆，保留最近 8 轮对话上下文
+- **可配置提示词**：回答与问题改写模板支持通过 `prompts/*.txt` 独立维护
 - **索引持久化**：自动保存向量索引，支持增量更新
 - **交互式界面**：命令行交互模式，支持批量提问
 
@@ -125,6 +128,9 @@ rag-postgraduate-qa/
 ├── requirements.txt            # 依赖列表
 ├── .env                        # 环境变量
 ├── README.md                   # 本文档
+├── prompts/
+│   ├── answer_prompt.txt       # 回答模板
+│   └── question_rewrite_prompt.txt  # 多轮对话问题改写模板
 ├── data/
 │   ├── raw_docs/              # 原始文档目录
 │   │   ├── computer-postgraduate-408.md
@@ -143,8 +149,8 @@ rag-postgraduate-qa/
 
 ```python
 def split_documents(self, documents: List[Document],
-                   chunk_size: int = 500,        # 块大小（字符数）
-                   chunk_overlap: int = 50) -> List[Document]:  # 重叠大小
+                   chunk_size: int = 200,        # 块大小（字符数）
+                   chunk_overlap: int = 20) -> List[Document]:  # 重叠大小
 ```
 
 - **chunk_size**：越小检索粒度越细，但索引更大；越大上下文更完整，但可能丢失细节
@@ -178,6 +184,17 @@ final_retrieval_k: int = 10                       # 返回文档数
 similarity_threshold: float = 0.3                 # 相似度阈值
 ```
 
+### 生成与提示词配置
+
+```python
+# 回答模板文件路径（默认）
+prompt_template_path: str = "./prompts/answer_prompt.txt"
+```
+
+- `prompts/answer_prompt.txt`：用于最终回答生成
+- `prompts/question_rewrite_prompt.txt`：用于多轮对话时的问题改写（将追问改写为完整问题）
+- 若模板文件不存在，系统会回退到内置模板并输出告警日志
+
 ## 工作流程
 
 ```
@@ -192,6 +209,10 @@ similarity_threshold: float = 0.3                 # 相似度阈值
 构建索引 (FAISS) → 保存到 data/indices/faiss_index
     ↓
 用户提问
+    ↓
+领域问题判断（非计算机考研问题直接拒答）
+    ↓
+问题改写（多轮对话时）
     ↓
 检索相关文档 (similarity_score_threshold)
     ↓
