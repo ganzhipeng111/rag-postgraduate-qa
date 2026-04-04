@@ -1,12 +1,13 @@
 # LangChain RAG Agent for Computer Postgraduate QA
 
-一个基于 LangChain + FAISS + DeepSeek LLM 的检索增强生成（RAG）系统，专为计算机考研问答设计。
+一个基于 LangChain + FAISS + BM25（RRF 融合）+ DeepSeek LLM 的检索增强生成（RAG）系统，专为计算机考研问答设计。
 
 ## 功能特性
 
 - **原始文本直接处理**：无需预处理，直接读取 `.md/.txt` 文档
 - **智能文档切分**：支持中文友好的递归分割（按段落、句子、标点符号）
-- **高效向量检索**：基于 FAISS 的相似度搜索，毫秒级响应
+- **混合检索**：FAISS 向量检索 + BM25 关键词检索，经 RRF 融合重排
+- **元数据过滤**：RRF 后对结果做科目硬过滤、元数据软打分与不足时回退，减少无关片段
 - **LLM 问答链**：集成 DeepSeek/OpenAI 等 LLM，生成准确答案
 - **领域问题拦截**：非计算机考研问题会在检索前被识别并礼貌拒答
 - **多轮对话记忆**：默认启用滑动窗口记忆，保留最近 8 轮对话上下文
@@ -79,7 +80,7 @@ python langchain_rag_agent.py --rebuild --interactive
 
 ```
 LangChain RAG Agent - 交互模式
-基于DeepSeek和FAISS的计算机考研问答系统
+基于 DeepSeek、FAISS+BM25 混合检索的计算机考研问答系统
 输入 'quit' 或 'exit' 退出
 ============================================================
 
@@ -180,9 +181,26 @@ llm_max_tokens: int = 2000                        # 最大输出长度
 ### 检索配置
 
 ```python
-final_retrieval_k: int = 10                       # 返回文档数
-similarity_threshold: float = 0.3                 # 相似度阈值
+final_retrieval_k: int = 10                       # 最终返回文档数（混合检索各分支与 RRF 输出均参考此规模）
+similarity_threshold: float = 0.3                 # FAISS 相似度阈值（similarity_score_threshold）
+rrf_k: int = 60                                   # RRF 融合参数 k
+bm25_k1 / bm25_b: float                           # BM25 参数（config 中预留；当前实现使用 rank-bm25 默认）
+metadata_weights: dict                            # 软打分权重：subject/year/difficulty/source_authority
 ```
+
+检索管线简述：
+
+1. **FAISS**：`similarity_score_threshold` 召回  
+2. **BM25**：`BM25Retriever` 关键词召回  
+3. **RRF**：两路结果融合排序  
+4. **硬过滤**：当能从问题中推断出科目（如数据结构/操作系统等）时，优先保留 `subject` 匹配的文档；若过滤后过少则**回退**为未过滤的 RRF 结果  
+5. **软打分**：按 `config.py` 中 `metadata_weights` 对 `subject`、`year`、`difficulty`、`source_authority` 等加权微调顺序  
+6. **回退**：软重排后若仍为空，取 RRF 前 `final_retrieval_k` 条
+
+文档元数据（用于上述过滤）：
+
+- 从 `data/raw_docs/` 加载时，会根据**文件名**推断默认 `subject`（如含 `408`、网络、操作系统等关键词），并写入 `difficulty`、`source_authority` 等占位字段  
+- 若直接加载已有 FAISS 索引且块上缺少元数据，启动时会尝试从 `source`/`file_name` **补全**旧索引块
 
 ### 生成与提示词配置
 
@@ -214,7 +232,11 @@ prompt_template_path: str = "./prompts/answer_prompt.txt"
     ↓
 问题改写（多轮对话时）
     ↓
-检索相关文档 (similarity_score_threshold)
+混合检索：FAISS (similarity_score_threshold) + BM25
+    ↓
+RRF 融合重排
+    ↓
+元数据：硬过滤 → 软打分 → 不足时回退
     ↓
 LLM 生成答案 (DeepSeek/OpenAI)
     ↓
@@ -234,6 +256,9 @@ A: 当前基于检索到的文档数量启发式计算。可在 `query()` 方法
 
 **Q: 支持哪些文档格式？**  
 A: 目前支持 `.md` 和 `.txt`。可扩展支持 `.pdf`、`.docx` 等格式。
+
+**Q: 参考资料仍出现不太相关的段落怎么办？**  
+A: 可适当提高 `similarity_threshold`，或在文档文件名中包含科目关键词（如 `408`、网络、操作系统等）以便 `subject` 推断更准确；也可在 `config.py` 中调整 `metadata_weights` 与 `final_retrieval_k`。
 
 ## 贡献指南
 

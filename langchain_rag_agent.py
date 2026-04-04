@@ -9,6 +9,7 @@ import json
 import argparse
 import logging
 import re
+import jieba
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Union
 from datetime import datetime
@@ -25,15 +26,136 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import JSONLoader
 from langchain_community.vectorstores import FAISS
 from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_community.retrievers import BM25Retriever
 from langchain_classic.chains import RetrievalQA, ConversationalRetrievalChain
 from langchain_classic.memory import ConversationBufferMemory, ConversationBufferWindowMemory
 from langchain_core.prompts import PromptTemplate
 from langchain_core.documents import Document
+from langchain_core.retrievers import BaseRetriever
 from langchain_openai import ChatOpenAI
 from collections import deque
 
 # 本地导入
 from config import ConfigManager
+
+
+class RRFHybridRetriever(BaseRetriever):
+    """融合FAISS与BM25的RRF混合检索器"""
+
+    faiss_retriever: Any
+    bm25_retriever: Any
+    rrf_k: int = 60
+    top_k: int = 10
+    metadata_weights: Dict[str, float] = {}
+    min_authority: float = 0.0
+    min_after_hard_filter: int = 3
+
+    @staticmethod
+    def _doc_key(doc: Document) -> str:
+        metadata = doc.metadata or {}
+        source = str(metadata.get("source", ""))
+        content_hash = hashlib.md5(doc.page_content.encode("utf-8")).hexdigest()
+
+        if source:
+            return f"src:{source}|h:{content_hash}"
+        return f"content:{content_hash}"
+
+    def _infer_query_subjects(self, query: str) -> List[str]:
+        text = (query or "").lower()
+        subject_map = {
+            "数据结构": ["数据结构", "链表", "栈", "队列", "树", "图", "排序", "查找"],
+            "计算机组成原理": ["组成原理", "计组", "cpu", "cache", "流水线", "指令", "中断"],
+            "操作系统": ["操作系统", "进程", "线程", "死锁", "内存管理", "分页", "调度", "虚拟内存", "页表", "缺页", "置换", "lru", "fifo", "clock"],
+            "计算机网络": ["计算机网络", "计网", "tcp", "udp", "路由", "网络层", "传输层", "应用层"]
+        }
+        matched = []
+        for subject, keywords in subject_map.items():
+            if any(k in text for k in keywords):
+                matched.append(subject)
+        return matched
+
+    def _rrf_merge(self, ranked_lists: List[List[Document]]) -> List[tuple[Document, float]]:
+        score_map: Dict[str, float] = {}
+        doc_map: Dict[str, Document] = {}
+
+        for ranked_docs in ranked_lists:
+            for rank_idx, doc in enumerate(ranked_docs):
+                key = self._doc_key(doc)
+                doc_map[key] = doc
+                score_map[key] = score_map.get(key, 0.0) + 1.0 / (self.rrf_k + rank_idx + 1)
+
+        merged = sorted(score_map.items(), key=lambda x: x[1], reverse=True)
+        return [(doc_map[key], score) for key, score in merged]
+
+    def _hard_filter(self, docs_with_scores: List[tuple[Document, float]], query: str) -> List[tuple[Document, float]]:
+        target_subjects = self._infer_query_subjects(query)
+        if not target_subjects:
+            return docs_with_scores
+
+        filtered: List[tuple[Document, float]] = []
+        for doc, score in docs_with_scores:
+            metadata = doc.metadata or {}
+            doc_subject = str(metadata.get("subject", "")).strip()
+            # 允许“综合”作为兜底科目，避免408综合文档被误过滤
+            if doc_subject and (doc_subject in target_subjects or doc_subject == "综合"):
+                filtered.append((doc, score))
+
+        # 回退策略：硬过滤后过少，回退到原始RRF结果
+        if len(filtered) < self.min_after_hard_filter:
+            return docs_with_scores
+        return filtered
+
+    def _soft_rerank(self, docs_with_scores: List[tuple[Document, float]], query: str) -> List[Document]:
+        target_subjects = self._infer_query_subjects(query)
+        w_subject = float(self.metadata_weights.get("subject", 0.4))
+        w_authority = float(self.metadata_weights.get("source_authority", 0.1))
+        w_year = float(self.metadata_weights.get("year", 0.2))
+        w_difficulty = float(self.metadata_weights.get("difficulty", 0.3))
+
+        scored_docs: List[tuple[Document, float]] = []
+        for doc, base_score in docs_with_scores:
+            metadata = doc.metadata or {}
+            final_score = base_score
+
+            doc_subject = str(metadata.get("subject", "")).strip()
+            if target_subjects and doc_subject in target_subjects:
+                final_score += w_subject
+            elif doc_subject == "综合":
+                final_score += w_subject * 0.5
+
+            source_authority = float(metadata.get("source_authority", 0.0) or 0.0)
+            if source_authority >= self.min_authority:
+                final_score += w_authority * source_authority
+
+            year = metadata.get("year")
+            if isinstance(year, int):
+                year_score = max(0.0, min(1.0, (year - 2016) / 10.0))
+                final_score += w_year * year_score
+
+            # 简单难度匹配（查询出现“基础/概念”偏easy，出现“深入/原理/推导”偏hard）
+            difficulty = str(metadata.get("difficulty", "")).lower()
+            q = (query or "").lower()
+            if any(k in q for k in ["基础", "入门", "概念"]) and difficulty in ["easy", "basic", "初级"]:
+                final_score += w_difficulty
+            elif any(k in q for k in ["深入", "原理", "推导", "证明"]) and difficulty in ["hard", "advanced", "高级"]:
+                final_score += w_difficulty
+
+            scored_docs.append((doc, final_score))
+
+        scored_docs.sort(key=lambda x: x[1], reverse=True)
+        return [doc for doc, _ in scored_docs[: self.top_k]]
+
+    def _get_relevant_documents(self, query: str, *, run_manager: Any = None) -> List[Document]:
+        faiss_docs = self.faiss_retriever.invoke(query)
+        bm25_docs = self.bm25_retriever.invoke(query)
+        merged = self._rrf_merge([faiss_docs, bm25_docs])
+        hard_filtered = self._hard_filter(merged, query=query)
+        reranked = self._soft_rerank(hard_filtered, query=query)
+
+        # 最终回退：若软重排结果为空，回退到RRF前top_k
+        if not reranked:
+            return [doc for doc, _ in merged[: self.top_k]]
+        return reranked
 
 class SlidingWindowMemory:
     """滑动窗口记忆，保留最近N轮对话"""
@@ -204,16 +326,34 @@ class LangChainRAGAgent:
         if not file_paths:
             raise FileNotFoundError(f"原始文档目录中没有 .md/.txt 文件: {raw_docs_dir}")
 
+        def infer_subject_from_filename(file_name: str) -> str:
+            name = file_name.lower()
+            if "network" in name or "网络" in name or "计网" in name:
+                return "计算机网络"
+            if "os" in name or "操作系统" in name:
+                return "操作系统"
+            if "组成" in name or "计组" in name:
+                return "计算机组成原理"
+            if "数据结构" in name:
+                return "数据结构"
+            if "408" in name:
+                return "综合"
+            return "综合"
+
         documents: List[Document] = []
         for file_path in file_paths:
             content = file_path.read_text(encoding="utf-8")
+            subject = infer_subject_from_filename(file_path.name)
             documents.append(
                 Document(
                     page_content=content,
                     metadata={
                         "id": file_path.stem,
                         "source": str(file_path),
-                        "file_name": file_path.name
+                        "file_name": file_path.name,
+                        "subject": subject,
+                        "difficulty": "medium",
+                        "source_authority": 0.8 if "408" in file_path.name else 0.6
                     }
                 )
             )
@@ -379,6 +519,86 @@ class LangChainRAGAgent:
 
         return retriever
 
+    def get_documents_from_vector_store(self, vector_store: FAISS) -> List[Document]:
+        """从FAISS向量库提取文档，用于构建BM25索引"""
+        docstore = getattr(vector_store, "docstore", None)
+        if docstore is None or not hasattr(docstore, "_dict"):
+            raise ValueError("无法从FAISS向量库提取文档，docstore结构不支持")
+
+        docs = [doc for doc in docstore._dict.values() if isinstance(doc, Document)]
+        if not docs:
+            raise ValueError("FAISS向量库中未找到可用于BM25的文档")
+
+        # 兼容旧索引：为缺失元数据的文档补默认值，保证过滤逻辑可用
+        for doc in docs:
+            metadata = doc.metadata or {}
+            source = str(metadata.get("source", "")).lower()
+            file_name = str(metadata.get("file_name", "")).lower()
+            text = f"{source} {file_name}"
+            if not metadata.get("subject"):
+                if "network" in text or "网络" in text or "计网" in text:
+                    metadata["subject"] = "计算机网络"
+                elif "os" in text or "操作系统" in text:
+                    metadata["subject"] = "操作系统"
+                elif "组成" in text or "计组" in text:
+                    metadata["subject"] = "计算机组成原理"
+                elif "数据结构" in text:
+                    metadata["subject"] = "数据结构"
+                elif "408" in text:
+                    metadata["subject"] = "综合"
+                else:
+                    metadata["subject"] = "综合"
+            metadata.setdefault("difficulty", "medium")
+            metadata.setdefault("source_authority", 0.8 if "408" in text else 0.6)
+            doc.metadata = metadata
+        return docs
+
+    def create_bm25_retriever(self, documents: List[Document], k: int = 10) -> BM25Retriever:
+        """创建BM25关键词检索器"""
+        def zh_preprocess_func(text: str) -> List[str]:
+            # BM25默认按空白切词，对中文效果较差；这里使用jieba分词
+            return [token for token in jieba.lcut_for_search(text) if token.strip()]
+
+        bm25_retriever = BM25Retriever.from_documents(
+            documents,
+            preprocess_func=zh_preprocess_func
+        )
+        bm25_retriever.k = k
+        return bm25_retriever
+
+    def create_hybrid_retriever(self,
+                                vector_store: FAISS,
+                                search_type: str,
+                                search_kwargs: Dict[str, Any],
+                                documents: List[Document],
+                                initial_k: int,
+                                final_k: int,
+                                rrf_k: int,
+                                metadata_weights: Dict[str, float]) -> RRFHybridRetriever:
+        """创建FAISS + BM25 + RRF混合检索器"""
+        hybrid_search_kwargs = dict(search_kwargs)
+        hybrid_search_kwargs["k"] = initial_k
+        faiss_retriever = self.create_retriever(
+            vector_store=vector_store,
+            search_type=search_type,
+            search_kwargs=hybrid_search_kwargs
+        )
+        bm25_retriever = self.create_bm25_retriever(documents=documents, k=initial_k)
+
+        logger.info(
+            f"创建混合检索器: FAISS({search_type}, k={initial_k}) + BM25(k={initial_k}), "
+            f"RRF重排(rrf_k={rrf_k}, top_k={final_k})"
+        )
+        return RRFHybridRetriever(
+            faiss_retriever=faiss_retriever,
+            bm25_retriever=bm25_retriever,
+            rrf_k=rrf_k,
+            top_k=final_k,
+            metadata_weights=metadata_weights,
+            min_authority=0.5,
+            min_after_hard_filter=max(2, final_k // 3)
+        )
+
     def create_qa_chain(self, retriever: Any, llm: Any,
                        chain_type: str = "stuff",
                        memory: bool = True) -> Any:
@@ -505,9 +725,11 @@ class LangChainRAGAgent:
 
         # 2. 加载或创建向量存储
         effective_vector_store_path = vector_store_path or self.config["system"]["indices_dir"] + "/faiss_index"
+        split_docs: List[Document] = []
         if not rebuild_index and Path(effective_vector_store_path).exists():
             # 加载现有向量存储
             self.vector_store = self.load_vector_store(effective_vector_store_path, self.embedding_model)
+            split_docs = self.get_documents_from_vector_store(self.vector_store)
         else:
             # 直接从原始文本目录构建索引
             raw_docs_dir = data_path or self.config["system"]["raw_docs_dir"]
@@ -520,15 +742,22 @@ class LangChainRAGAgent:
             # 创建向量存储（默认保存在项目 data/indices/faiss_index）
             self.vector_store = self.create_vector_store(split_docs, self.embedding_model, effective_vector_store_path)
 
-        # 3. 创建检索器
+        # 3. 创建混合检索器（FAISS + BM25 + RRF）
+        initial_k = self.config["retrieval"]["initial_retrieval_k"]
+        final_k = self.config["retrieval"]["final_retrieval_k"]
         search_kwargs = {
-            "k": self.config["retrieval"]["final_retrieval_k"],
+            "k": initial_k,
             "score_threshold": self.config["retrieval"]["similarity_threshold"]
         }
-        self.retriever = self.create_retriever(
-            self.vector_store,
+        self.retriever = self.create_hybrid_retriever(
+            vector_store=self.vector_store,
             search_type="similarity_score_threshold",
-            search_kwargs=search_kwargs
+            search_kwargs=search_kwargs,
+            documents=split_docs,
+            initial_k=initial_k,
+            final_k=final_k,
+            rrf_k=self.config["retrieval"]["rrf_k"],
+            metadata_weights=self.config["retrieval"].get("metadata_weights", {})
         )
 
         # 4. 初始化LLM
@@ -579,10 +808,10 @@ class LangChainRAGAgent:
             # 执行查询（尝试不同输入键以适应不同链类型）
             try:
                 # ConversationalRetrievalChain 通常使用 "question" 作为输入键
-                result = self.qa_chain({"question": question})
+                result = self.qa_chain.invoke({"question": question})
             except (KeyError, TypeError):
                 # 否则尝试 "query" 键（RetrievalQA）
-                result = self.qa_chain({"query": question})
+                result = self.qa_chain.invoke({"query": question})
 
             # 提取结果
             answer = result.get("result", "")
